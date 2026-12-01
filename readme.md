@@ -34,6 +34,24 @@ To use the sciexplorer module, clone this repository and install the package usi
 
 The results obtained using the SciExplorer framework are available in the GitHub repository [SciExplorerResults](https://github.com/MaxNaeg/SciExplorerResults.git).
 
+## Citation
+```bibtex
+@article{xnqc-q6nt,
+  title = {Agentic Exploration of Physics Models},
+  author = {N{\"a}gele, Maximilian and Marquardt, Florian},
+  journal = {Phys. Rev. X},
+  volume = {16},
+  issue = {3},
+  pages = {031002},
+  numpages = {18},
+  year = {2026},
+  month = {Jul},
+  publisher = {American Physical Society},
+  doi = {10.1103/xnqc-q6nt},
+  url = {https://link.aps.org/doi/10.1103/xnqc-q6nt}
+}
+```
+
 
 
 
