@@ -163,10 +163,15 @@ def run_with_timeout(func, input, timeout=TIMEOUT):
     def handler(signum, frame):
         raise TimeoutError(f"Function {func.__name__} timed out after {timeout} seconds.")
 
-    signal.signal(signal.SIGALRM, handler)
-    signal.alarm(timeout)  # Set the timeout to the specified value
-    result = func(input)
-    signal.alarm(0)  # Cancel the alarm if finished in time
+    old_handler = signal.signal(signal.SIGALRM, handler) # Set the new handler for SIGALRM
+    signal.alarm(timeout)  # Set the timeout to the specified value, so signal will be sent after 'timeout' seconds
+    try:
+        result = func(input)
+    except Exception as e:
+        raise e
+    finally:
+        signal.alarm(0)  # Cancel the alarm if finished in time or function returned
+        signal.signal(signal.SIGALRM, old_handler)  # Restore the old handler
     return result
 
 
