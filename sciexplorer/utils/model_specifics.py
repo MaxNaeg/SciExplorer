@@ -1,5 +1,5 @@
 import json
-MODEL_TYPE = "openai"  # or "gemini"
+MODEL_TYPE = "openai"  # or "gemini" or "anthropic"
 
 
 
@@ -25,6 +25,19 @@ def format_image_for_gemini(base64_str, mime:str="png"):
         },
         "media_resolution": {
         "level": GEMINI_MEDIA_RESOLUTION}
+    }
+
+
+def format_image_for_anthropic(base64_str: str, mime: str = "png"):
+    """Return a dictionary representing an image for Anthropic API."""
+    media_type = mime if "/" in mime else f"image/{mime}"
+    return {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": media_type,
+            "data": base64_str,
+        },
     }
 # print message for different APIs-------------------------------------------------------------------------------------------
 def return_parsed_message_for_openai(message_dict:dict, image_counter:int=0) -> tuple[list[tuple[str, str, str]], list[str]]:
@@ -168,6 +181,13 @@ def return_parsed_message_for_chat_openai(message_dict:dict, image_counter:int=0
     role = message_dict.get("type", "unknown").upper()
     message_strings = []
     image_strings = []
+    # Some chat-completions providers (e.g. local vLLM serving reasoning models
+    # like gemma4) return the chain-of-thought in additional_kwargs rather than
+    # in the content. Surface it as a REASONING block before the answer text.
+    additional_kwargs = message_dict.get("additional_kwargs") or {}
+    reasoning = additional_kwargs.get("reasoning_content") or additional_kwargs.get("reasoning")
+    if isinstance(reasoning, str) and reasoning.strip():
+        message_strings.append((role, "REASONING", reasoning))
     content = message_dict.get("content", "")
     if content is not None:
         if isinstance(content, str):
@@ -224,16 +244,91 @@ def return_parsed_message_for_chat_openai(message_dict:dict, image_counter:int=0
     return message_strings, image_strings
 
 
+def return_parsed_message_for_anthropic(message_dict: dict, image_counter: int = 0) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Parse a message dictionary from Anthropic API into normalized message and image lists."""
+    role = message_dict.get("type", "unknown").upper()
+    message_strings = []
+    image_strings = []
+
+    content = message_dict.get("content", "")
+    if content is not None:
+        if isinstance(content, str):
+            message_strings.append((role, "TEXT", content))
+        elif isinstance(content, list):
+            for content_part in content:
+                if isinstance(content_part, str):
+                    message_strings.append((role, "TEXT", content_part))
+                    continue
+                if not isinstance(content_part, dict):
+                    message_strings.append((role, "UNKNOWN", str(content_part)))
+                    continue
+
+                content_type = content_part.get("type", "unknown")
+                if content_type == "text":
+                    message_strings.append((role, "TEXT", content_part.get("text", "")))
+                elif content_type in {"thinking", "reasoning"}:
+                    reasoning = content_part.get("thinking", content_part.get("text", ""))
+                    message_strings.append((role, "REASONING", str(reasoning)))
+                elif content_type in {"tool_use", "function_call"}:
+                    message_strings.append((role, "FUNCTION CALL", content_part.get("name", "")))
+                    args = content_part.get("input", content_part.get("args", {}))
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except json.JSONDecodeError:
+                            args = {"value": args}
+                    if isinstance(args, dict):
+                        for arg_name, arg_value in args.items():
+                            message_strings.append((role, "FUNCTION ARGUMENT", f"{arg_name}:{arg_value}"))
+                    else:
+                        message_strings.append((role, "FUNCTION ARGUMENT", f"value:{args}"))
+                elif content_type == "image":
+                    source = content_part.get("source", {})
+                    if isinstance(source, dict):
+                        image_data = source.get("data", "")
+                        if image_data:
+                            message_strings.append((role, "IMAGE", f"<<Image {image_counter}>>"))
+                            image_strings.append(image_data)
+                            image_counter += 1
+                else:
+                    message_strings.append((role, "UNKNOWN", str(content_part)))
+        else:
+            raise ValueError("Expected content to be either a string or a list.")
+    else:
+        message_strings.append((role, "NO CONTENT", ""))
+
+    # tool_calls = message_dict.get("tool_calls", [])
+    # for call in tool_calls:
+    #     if not isinstance(call, dict):
+    #         continue
+    #     message_strings.append((role, "FUNCTION CALL", call.get("name", "")))
+    #     args = call.get("args", call.get("input", {}))
+    #     if isinstance(args, str):
+    #         try:
+    #             args = json.loads(args)
+    #         except json.JSONDecodeError:
+    #             args = {"value": args}
+    #     if isinstance(args, dict):
+    #         for arg_name, arg_value in args.items():
+    #             message_strings.append((role, "FUNCTION ARGUMENT", f"{arg_name}:{arg_value}"))
+    #     elif args:
+    #         message_strings.append((role, "FUNCTION ARGUMENT", f"value:{args}"))
+
+    return message_strings, image_strings
+
+
 # Dictionaries to get functions based on MODEL_TYPE---------------------------------------------------------------------------
 format_image_results_dict = {
     "openai": format_image_for_openai,
     "gemini": format_image_for_gemini,
+    "anthropic": format_image_for_anthropic,
     'chat_openai': format_image_for_openai,
 }
 
 return_parsed_messages_dict = {
     "openai": return_parsed_message_for_openai,
     "gemini": return_parsed_message_for_gemini,
+    "anthropic": return_parsed_message_for_anthropic,
     'chat_openai': return_parsed_message_for_chat_openai,
 }
 

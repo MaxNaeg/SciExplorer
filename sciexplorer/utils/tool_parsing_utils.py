@@ -65,7 +65,7 @@ def function_to_result_label_tool(func:callable)->callable:
     doc = doc.rstrip()  # clean trailing whitespace
     
     # Choose format: we’ll just append a clear line
-    new_doc_line = '\nThe parameter `result_label` will be prefixed to the keys of the dictionary returned by this function, e.g., ' \
+    new_doc_line = '\n\nThe parameter `result_label` will be prefixed to the keys of the dictionary returned by this function, e.g., ' \
     'if `result_label=""` the function would return {"<key0>": value0, ...} and if `result_label="test_"`, the function would return {"test_<key0>": value0, ...}. ' \
     'Make sure to use result_labels which are valid starts of python variable names.'
     #f"\n'result_label' is used to save the result in the format <result_label><returned_result_name>."

@@ -1,6 +1,9 @@
 
 import os
+import re
+import inspect
 import json
+import zipfile
 import cloudpickle as pickle
 import time
 from datetime import datetime
@@ -14,6 +17,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.types import Command
 
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_anthropic import ChatAnthropic
 
 
 from typing_extensions import TypedDict
@@ -54,7 +58,8 @@ class GraphState(TypedDict):
     backoff_factor: int  # backoff factor for LLM calls with backoff
     initial_delay: int # initial delay for LLM calls with backoff
     intermediate_human_messages: bool # whether to insert human messages at each step to inform the model about remaining steps and tools. The content of the human message can be controlled via the intermediate_message_list argument.
-
+    tool_images_as_human_messages: bool # whether to send images returned from tools as separate HumanMessages (after a HumanMessage indicating that these are the results from the tool call). This is needed for some models (e.g. Mistral) to properly display images, while for others (e.g. Gemini) it is better to send images as part of the ToolMessage.
+    saved_json_path: str | None # concrete path to the saved all_*.json conversation file, if saving succeeded.
 
 
 
@@ -119,7 +124,7 @@ def tool_node(state: dict) -> Command[Literal['llm_call_node']]:
     # high number to allow unlimited tool uses if no max set
     max_tool_uses = state.get('max_tool_uses', int(1e9))
     _fields = state.get('_fields', {})
-    intermediate_human_messages = state.get('intermediate_human_messages', True)
+    tool_images_as_human_messages = state.get('tool_images_as_human_messages', False)
     all_images = []
     for tool_call in messages[-1].tool_calls:
         images = []
@@ -149,7 +154,7 @@ def tool_node(state: dict) -> Command[Literal['llm_call_node']]:
                 observation = f"{e.__class__.__name__}: {e}"
         else:
             observation = f"Maximum tool uses {max_tool_uses} reached. Cannot call tool {tool_call['name']}."
-        if intermediate_human_messages:
+        if not tool_images_as_human_messages:
             messages.append(ToolMessage(content=[{"type": "text", "text":observation},] + images,
                                         tool_call_id=tool_call["id"]))
         else:
@@ -157,11 +162,11 @@ def tool_node(state: dict) -> Command[Literal['llm_call_node']]:
                                         tool_call_id=tool_call["id"]))
         if state.get('print_intermediate', False):
             print_message(messages[-1].model_dump())
-    if not intermediate_human_messages and all_images:
+    if tool_images_as_human_messages and all_images:
         messages.append(AIMessage(content="Please show me the images from the last tool calls."))
         if state.get('print_intermediate', False):
             print_message(messages[-1].model_dump())
-        messages.append(HumanMessage(content=[{"type": "text", "text": "Here are the images."}] + all_images))
+        messages.append(HumanMessage(content=[{"type": "text", "text": "Here are the images. "}] + all_images))
         
     return Command(update={'messages': messages, '_fields': _fields, 'tool_calls': tool_calls, 'tools_by_name': tools_by_name},
             goto='llm_call_node')
@@ -237,26 +242,107 @@ def final_message_node(state: dict) -> Command[Literal[END]]:
             goto=END)
 
 
+def get_tool_metadata(tool: Any) -> dict:
+    '''Extracts the metadata of a single bound tool (name, description/docstring, input schema).
+
+    Works for LangChain BaseTool instances as well as for plain dicts describing
+    provider-inbuilt tools (e.g. {'type': 'web_search'}), which are returned unchanged.'''
+    if isinstance(tool, dict):  # inbuilt/provider tool, already a JSON-serializable spec
+        return dict(tool)
+
+    metadata = {'name': getattr(tool, 'name', getattr(tool, '__name__', None)),
+                'description': getattr(tool, 'description', None),
+                'docstring': inspect.getdoc(getattr(tool, 'func', tool)),
+                'type': type(tool).__name__,
+                }
+    # Schema of the arguments the LLM actually has to provide (injected args excluded)
+    # and the full argument schema of the underlying function.
+    for schema_key, attr in (('input_schema', 'tool_call_schema'), ('args_schema', 'args_schema')):
+        schema = getattr(tool, attr, None)
+        try:
+            metadata[schema_key] = schema.model_json_schema() if schema is not None else None
+        except Exception as e:
+            metadata[schema_key] = f'{e.__class__.__name__}: {e}'
+    try:
+        metadata['args'] = tool.args
+    except Exception as e:
+        metadata['args'] = f'{e.__class__.__name__}: {e}'
+    return metadata
+
+
+def get_tools_metadata(tools: dict | list) -> dict:
+    '''Returns {tool_name: metadata} for a dict of tools (as in state['tools_by_name']) or a list of tools.'''
+    tool_list = list(tools.values()) if isinstance(tools, dict) else list(tools)
+    metadata = {}
+    for i, tool in enumerate(tool_list):
+        try:
+            entry = get_tool_metadata(tool)
+        except Exception as e:
+            entry = {'error': f'{e.__class__.__name__}: {e}'}
+        name = entry.get('name') or entry.get('type') or f'tool_{i}'
+        while name in metadata:  # keep every tool even if names collide
+            name = f'{name}_{i}'
+        metadata[name] = entry
+    return metadata
+
+
+def _sanitize_filename(name: str) -> str:
+    '''Turns an arbitrary field key into a safe file name for a zip entry.'''
+    safe = re.sub(r'[^A-Za-z0-9._-]', '_', str(name))
+    return safe or 'field'
+
+
+def load_fields(zip_path: str) -> dict:
+    '''Loads a fields zip written by save_exploration back into a {key: value} dict.
+
+    Each field was pickled individually into its own .pkl entry; a manifest.json entry
+    maps entry names back to the original field keys.'''
+    fields = {}
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        names = set(zf.namelist())
+        manifest = json.loads(zf.read('manifest.json')) if 'manifest.json' in names else {}
+        for entry in names:
+            if entry == 'manifest.json' or not entry.endswith('.pkl'):
+                continue
+            key = manifest.get(entry, entry[:-len('.pkl')])
+            fields[key] = pickle.loads(zf.read(entry))
+    return fields
+
+
 def save_exploration(final_state:GraphState, save_path: str, add_to_save_name: str = "",
                      initial_message: str = None,
                      system_message: str = None,
                      max_iterations: int = None,
                      max_tool_uses: int = None,
                      tools_by_name: dict = None,
+                     inbuilt_tools: list = None,
                      print_long_arrays: bool = False,
                      ask_for_final_message_str:str = None,
                      intermediate_message_list: list[str] = None,
                      add_to_saved_dict: dict = None,
-                     add_tools_to_fields: bool = None,):
+                     add_tools_to_fields: bool = None,
+                     max_field_pickle_size: int = None,
+                     max_total_pickle_size: int = None,) -> str | None:
     '''Saves the exploration result to the specified path.
-    Pickles the fields dict separately, and saves all other information in a json file.'''
+    Pickles each field individually and bundles them into a single .zip, and saves all
+    other information in a json file.
+
+    Args:
+        max_field_pickle_size: If set, any individual field whose pickled size (in bytes)
+            exceeds this limit is skipped.
+        max_total_pickle_size: If set, the largest remaining fields are dropped one by one
+            until the combined pickled size (in bytes) fits within this limit.
+
+    Returns the path to the saved JSON conversation file, or None if JSON saving failed.'''
 
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     os.makedirs(save_path, exist_ok=True)
+    saved_json_path = os.path.join(save_path, f'{add_to_save_name}all_{timestamp}.json')
+    json_save_succeeded = False
     # with open(os.path.join(save_path, 'final_state.pkl'), 'wb') as f:
     #     pickle.dump(final_state, f)
     try:
-        with open(os.path.join(save_path, f'{add_to_save_name}all_{timestamp}.json'), 'w') as f:
+        with open(saved_json_path, 'w') as f:
             all_dict = {'messages': [message.model_dump() for message in final_state.get('messages', [])],
                 'final_runtime': final_state.get('final_runtime', None),
                 'result': replace_arrays_with_lists(final_state.get('result', None)),
@@ -269,28 +355,67 @@ def save_exploration(final_state:GraphState, save_path: str, add_to_save_name: s
                 'steps': final_state.get('steps', None),
                 'tool_calls': final_state.get('tool_calls', None),
                 'tools': list(tools_by_name.keys()),
+                'tools_metadata': get_tools_metadata(tools_by_name),
+                'inbuilt_tools_metadata': get_tools_metadata(inbuilt_tools) if inbuilt_tools else None,
                 'intermediate_message_list': intermediate_message_list,
                 'add_tools_to_fields': add_tools_to_fields,
                 }
             if add_to_saved_dict:
                 all_dict.update(add_to_saved_dict)
             json.dump(all_dict, f, indent=4)
-        print(f'Saved results to {os.path.join(save_path, f"{add_to_save_name}all_{timestamp}.json")}')
+        print(f'Saved results to {saved_json_path}')
+        json_save_succeeded = True
     except Exception as e:
         print(f"Error saving all.json: {e}")
     try:
-        with open(os.path.join(save_path, f'{add_to_save_name}fields_{timestamp}.pkl'), 'wb') as f:
-            pickleable_fields = {}
-            for key, value in final_state['_fields'].items():
-                try:
-                    pickle.dumps(value)
-                    pickleable_fields[key] = value
-                except Exception as e:
-                    print(f"Could not pickle field {key}: {e}")
-            pickle.dump(pickleable_fields, f)
-        print(f'Saved fields to {os.path.join(save_path, f"{add_to_save_name}fields_{timestamp}.pkl")}')
+        # Pickle each field individually so they can be size-filtered and stored separately.
+        pickled_fields = {}  # key -> pickled bytes
+        for key, value in final_state['_fields'].items():
+            try:
+                pickled_fields[key] = pickle.dumps(value)
+            except Exception as e:
+                print(f"Could not pickle field {key}: {e}")
+
+        # Reject individual fields exceeding the single-field size limit.
+        if max_field_pickle_size is not None:
+            for key in list(pickled_fields.keys()):
+                size = len(pickled_fields[key])
+                if size > max_field_pickle_size:
+                    print(f"Skipping field '{key}' ({size} bytes) exceeding "
+                          f"max_field_pickle_size ({max_field_pickle_size} bytes).")
+                    del pickled_fields[key]
+
+        # Enforce the total size limit by dropping the largest fields until the rest fits.
+        if max_total_pickle_size is not None:
+            total = sum(len(v) for v in pickled_fields.values())
+            while total > max_total_pickle_size and pickled_fields:
+                largest_key = max(pickled_fields, key=lambda k: len(pickled_fields[k]))
+                dropped = len(pickled_fields.pop(largest_key))
+                total -= dropped
+                print(f"Dropping field '{largest_key}' ({dropped} bytes) to satisfy "
+                      f"max_total_pickle_size ({max_total_pickle_size} bytes).")
+
+        zip_path = os.path.join(save_path, f'{add_to_save_name}fields_{timestamp}.zip')
+        manifest = {}  # zip entry name -> original field key
+        used_names = set()
+        with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for key, data in pickled_fields.items():
+                safe = _sanitize_filename(key)
+                entry = f'{safe}.pkl'
+                # Avoid collisions after sanitizing distinct keys to the same file name.
+                i = 1
+                while entry in used_names:
+                    entry = f'{safe}_{i}.pkl'
+                    i += 1
+                used_names.add(entry)
+                manifest[entry] = key
+                zf.writestr(entry, data)
+            zf.writestr('manifest.json', json.dumps(manifest, indent=2))
+        print(f'Saved {len(pickled_fields)} fields to {zip_path}')
     except Exception as e:
-        print(f"Error saving fields.pkl: {e}")
+        print(f"Error saving fields.zip: {e}")
+
+    return saved_json_path if json_save_succeeded else None
 
 def run_exploration(
         model: BaseChatModel,
@@ -316,6 +441,10 @@ def run_exploration(
         backoff_factor: int = 2, 
         initial_delay: int = 10,
         intermediate_human_messages: bool = True,
+        tool_images_as_human_messages: bool = False,
+        max_field_pickle_size: int = None,
+        max_total_pickle_size: int = None,
+        debug: bool = False,
 ) -> GraphState:
     """Runs an exploration loop using the provided model and tools.
     Args:
@@ -345,6 +474,10 @@ def run_exploration(
         initial_delay: int, initial delay for LLM calls with backoff in seconds
         intermediate_human_messages: bool, Insert human messages at each step to inform the model about remaining steps and tools. The content of the human message can be controlled via the intermediate_message_list argument.
                                     If False, this will not interleave human messages and also communicate images in tool results as HumanMessages. This is needed e.g. for Mistral models.
+        tool_images_as_human_messages: bool, if True, images returned from tools will be sent as separate HumanMessages (after a HumanMessage indicating that these are the results from the tool call). This is needed for some models (e.g. Mistral) to properly display images, while for others (e.g. Gemini) it is better to send images as part of the ToolMessage.
+        max_field_pickle_size: int, if set, any individual field whose pickled size (in bytes) exceeds this limit is not saved.
+        max_total_pickle_size: int, if set, the largest fields are dropped one by one until the combined pickled size (in bytes) of all saved fields fits within this limit.
+        debug: bool, if True, runs the exploration in debug mode, where the actual LLM calls are not made and instead the initial state is returned. This is useful for testing purposes.
     Returns:
         GraphState: The final state of the exploration. Holding all messages, created fields, the result, and runtime.
     """
@@ -381,9 +514,7 @@ def run_exploration(
     print(f'--binding tools {[tool.name for tool in adapted_tools]}--')
     model = model.bind_tools(adapted_tools + (inbuilt_tools if inbuilt_tools is not None else []))
 
-    if isinstance(model.bound, ChatOpenAI):
-        format_image_for_model = get_format_image_function()
-    elif isinstance(model.bound, ChatGoogleGenerativeAI):
+    if isinstance(model.bound, (ChatOpenAI, ChatGoogleGenerativeAI, ChatAnthropic)):
         format_image_for_model = get_format_image_function()
     else:
         raise NotImplementedError(f"Models of type {type(model.bound)} are currently not supported in linear_exploration.py")
@@ -411,11 +542,13 @@ def run_exploration(
         ask_for_final_message_str=ask_for_final_message_str,
         print_intermediate=print_intermediate,
         final_runtime=None,
+        saved_json_path=None,
         invoke_kwargs=invoke_kwargs,
         max_retries=max_retries,
         backoff_factor=backoff_factor,
         initial_delay=initial_delay,
         intermediate_human_messages=intermediate_human_messages,
+        tool_images_as_human_messages=tool_images_as_human_messages,
     )
     
     agent_builder = StateGraph(GraphState)
@@ -431,24 +564,30 @@ def run_exploration(
     #display(Image(agent.get_graph(xray=True).draw_mermaid_png()))
 
     start_time = time.time()
-    final_state = agent.invoke(initial_state, {"recursion_limit": int(1e6)})
+    if debug:
+       final_state = initial_state 
+    else:
+        final_state = agent.invoke(initial_state, {"recursion_limit": int(1e6)})
     end_time = time.time()
     final_state['final_runtime'] = end_time - start_time
     print(f'--Exploration finished in {final_state["final_runtime"]:.2f} seconds.--')
     print(f'--Final result: {final_state["result"]}--')
 
     if save_path:
-        save_exploration(final_state, save_path, add_to_save_name=add_to_save_name,
+        final_state['saved_json_path'] = save_exploration(final_state, save_path, add_to_save_name=add_to_save_name,
                         initial_message=initial_message,
                         system_message=system_message,
                         max_iterations=max_iterations,
                         max_tool_uses=max_tool_uses,
                         tools_by_name=tools_by_name,
+                        inbuilt_tools=inbuilt_tools,
                         print_long_arrays=print_long_arrays,
                         ask_for_final_message_str=ask_for_final_message_str,
                         intermediate_message_list=intermediate_message_list,
                         add_to_saved_dict=add_to_saved_dict,
                         add_tools_to_fields=add_tools_to_fields,
+                        max_field_pickle_size=max_field_pickle_size,
+                        max_total_pickle_size=max_total_pickle_size,
             )
     return final_state
 

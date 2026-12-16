@@ -1,4 +1,5 @@
 import time
+import types
 import numpy as np
 import jax
 from sciexplorer.tools.tool_utils import ImageData
@@ -121,6 +122,8 @@ def get_description(field, print_all=PRINTALL, max_str_length=MAX_STR_LENGTH, ma
                 description = f"Dictionary with keys with values:\n"
                 for key, value in field.items():
                     description += f"{key}: {get_description(value, print_all, max_str_length, max_print_array_elements)}\n"
+            elif isinstance(field, types.FunctionType):
+                description = f"Function: {field.__name__ if hasattr(field, '__name__') else str(field)}"
             else:
                 description = str(field)
     else:
@@ -151,6 +154,8 @@ def get_description(field, print_all=PRINTALL, max_str_length=MAX_STR_LENGTH, ma
                 description += f"{key}: {get_description(value, print_all, max_str_length, max_print_array_elements)}\n"
         elif isinstance(field, ImageData):
             description = f"Image data."
+        elif isinstance(field, types.FunctionType):
+                description = f"Function: {field.__name__ if hasattr(field, '__name__') else str(field)}"
         else:
             description = str(field)
     if max_str_length is not None and len(description) > max_str_length:
@@ -158,16 +163,21 @@ def get_description(field, print_all=PRINTALL, max_str_length=MAX_STR_LENGTH, ma
     return description
 
 def add_text_to_message(message: str|list, text: str) -> list|str:
-    """Add text to a message, which can be either a string or a list of message parts."""
+    """Add text to a message, which can be either a string or a list of message parts.
+    For a list, the text is appended to the last part if that is a text part (e.g. a message with images
+    interleaved between text parts), otherwise to the first text part (e.g. text followed by images)."""
     if isinstance(message, str):
         message = message + text
     # handle case where  message is a list, e.g. with images
     elif isinstance(message, list):
         text_message_idx = None
-        for idx, content_part in enumerate(message):
-            if isinstance(content_part, dict) and content_part.get("type", None) == "text":
-                text_message_idx = idx
-                break
+        if message and isinstance(message[-1], dict) and message[-1].get("type", None) == "text":
+            text_message_idx = len(message) - 1
+        else:
+            for idx, content_part in enumerate(message):
+                if isinstance(content_part, dict) and content_part.get("type", None) == "text":
+                    text_message_idx = idx
+                    break
         if text_message_idx is not None:
             message[text_message_idx]["text"] +=  text
         else:
