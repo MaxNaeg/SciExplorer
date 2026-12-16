@@ -1,3 +1,9 @@
+# Phasonaut Branch
+This branch contains an updated version of SciExplorer used as the basis for the agents used in the publication:
+
+Robert Amelung, Maximilian Nägele, Florian Marquardt: "Fully Automated Discovery of Phase Diagrams Using Agentic Large Language Models", https://arxiv.org/abs/2611.26749
+
+
 # SciExplorer version 2
 
 This repository contains the code for the SciExplorer framework. SciExplorer builds on LLM APIs to create artificial scientist agents that can explore unknown systems by controlling experiments and running analysis code.
